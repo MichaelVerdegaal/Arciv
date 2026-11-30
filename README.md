@@ -185,7 +185,7 @@ names, identifiers, error strings and version numbers. Install it with the `sear
 
 ```bash
 uv tool install "arciv[search]"
-arciv search download                 # one-time embedding-model fetch (the only networked step)
+arciv search download                 # one-time model fetch (the only networked step)
 arciv search index ~/vault/notes      # chunk + embed + keyword-index every *.md under a directory
 arciv search query "onnx throughput"  # top matches across everything indexed
 ```
@@ -201,19 +201,27 @@ arciv search query "vector databases" | arciv extract -f - | arciv get -
 `--json` emits the same records as JSONL.
 
 `--mode` picks the retrievers. `hybrid` (the default) fuses the vector and the keyword ranking with
-reciprocal rank fusion; `vector` is semantic only; `keyword` is BM25 only and needs no model. Use the
-single modes to see why a result ranked where it did.
+reciprocal rank fusion; `vector` is semantic only; `keyword` is BM25 only and needs no embedding
+model. Use the single modes to see why a result ranked where it did.
 
 ```bash
 arciv search query "ORA-12541" --mode keyword
 arciv search query "why did the nightly job fail" --mode vector
 ```
 
+In every mode, a cross-encoder (gte-multilingual-reranker-base, English and Dutch) then reads the
+query together with each of the top 30 chunks and reorders them by relevance. It is slower than
+retrieval: on a 4-core 2.1 GHz CPU a query takes about 4 seconds instead of 1.5, half of the extra
+time spent loading the model. `--no-rerank` skips it. Without the reranker model (an older `arciv search
+download`), queries log a one-line hint and return results in retrieval order.
+
 Each `--json` record has:
 
-- `score`: what the results are sorted by, higher is better. The RRF score in hybrid mode, cosine
-  similarity in vector mode, BM25 relevance in keyword mode. Only compare scores within one query
-  and mode.
+- `rerank_score`: the cross-encoder's relevance, 0 to 1, higher is better; reranked results are
+  sorted by it. `null` with `--no-rerank`, without the reranker model, or past the top 30.
+- `retrieval_rank`: the 1-based position before reranking.
+- `score`: the retrieval score, higher is better. The RRF score in hybrid mode, cosine similarity in
+  vector mode, BM25 relevance in keyword mode. Only compare scores within one query and mode.
 - `confidence`: cosine similarity as a 0-100 percentage, or `null` when the vector side did not
   return the chunk (always `null` in keyword mode).
 - `vector_rank`, `keyword_rank`: the chunk's 1-based rank in each retriever's list, or `null` when
@@ -226,7 +234,7 @@ collections` lists them. `arciv search <command> --help` is the per-command refe
 extra installed, `arciv search` just prints an install hint.
 
 The vector index (a local Chroma store), the keyword index (an SQLite FTS5 file next to it) and the
-model live under the Arciv data dir by default (`arciv search status` prints the paths); an existing
+models live under the Arciv data dir by default (`arciv search status` prints the paths); an existing
 `~/.microrag` from the standalone MicroRag tool is reused as-is. Both indexes are derived data:
 delete them and rebuild from your notes any time. An index built before keyword search existed gets
 its keyword index on the next `arciv search refresh`, without re-embedding anything. Keyword search
