@@ -6,6 +6,7 @@ the search sub-app inherits Arciv's global flags (the parent callback sets
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -28,6 +29,8 @@ from arciv.cli.output import (
 )
 from arciv.search.fts import FtsIndex
 from arciv.search.indexer import index_directory
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 class _FakeEmbedder:
@@ -717,5 +720,8 @@ def test_query_help_documents_the_mode_flag(
 ) -> None:
     result = _search(runner, "query", "--help")
     assert result.exit_code == EXIT_OK
+    # Rich colors the help when it detects CI (GITHUB_ACTIONS), splitting
+    # "--mode" into separately styled pieces.
+    plain = ANSI_ESCAPE_RE.sub("", result.output)
     for word in ("--mode", "hybrid", "vector", "keyword"):
-        assert word in result.output
+        assert word in plain
