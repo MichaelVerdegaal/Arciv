@@ -11,8 +11,8 @@ from arciv.core.parse.parser import (
     parse_html,
 )
 
-# trafilatura keeps a global LRU and discards paragraphs it has seen before
-# (deduplicate=True). Each test therefore needs unique body text.
+# Unique body text per article, kept from when trafilatura's dedup cache was
+# global; html_to_markdown now uses a per-call cache.
 _counter = itertools.count()
 
 
@@ -125,11 +125,17 @@ class TestExtractMetadata:
         assert title is None
         assert author is None
 
+    def test_author_from_meta_tag(self):
+        html = (
+            '<html><head><title>T</title><meta name="author" content="Jane Doe">'
+            "</head><body><p>text</p></body></html>"
+        )
+        _, author = extract_metadata(html)
+        assert author == "Jane Doe"
+
 
 class TestParseHtml:
     def test_returns_conversion_result(self):
-        # Unique body: trafilatura's deduplicate=True keeps a global LRU of
-        # seen paragraphs, so reusing _ARTICLE here would be discarded.
         html = (
             "<html><head><title>Unique Title</title></head><body><article>"
             "<h1>Heading</h1><p>" + ("distinctword " * 80) + "</p>"
@@ -153,6 +159,14 @@ class TestParseHtml:
         result = parse_html(html)
         assert result is not None
         assert code_inclusive_word_count(html) > result.word_count
+
+    def test_same_page_twice_gives_same_markdown(self):
+        # Dedup cache is per call: a reparse must not drop text seen earlier.
+        html = _article()
+        first = html_to_markdown(html)
+        assert first is not None
+        for _ in range(3):
+            assert html_to_markdown(html) == first
 
     def test_returns_none_on_failure(self):
         assert parse_html("") is None
