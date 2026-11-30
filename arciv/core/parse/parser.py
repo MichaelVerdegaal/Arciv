@@ -1,9 +1,15 @@
 """HTML to Markdown conversion using trafilatura."""
 
 import re
+import warnings
 from dataclasses import dataclass
 
-from trafilatura import extract
+# trafilatura 2.4 probes urllib3's SOCKS support at import time, which emits a
+# DependencyWarning on stderr when PySocks is missing. Arciv never downloads
+# through trafilatura, so the SOCKS proxy path is irrelevant here.
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", message="SOCKS support in urllib3")
+    from trafilatura import extract
 
 from .clean_markdown import clean_markdown
 from .html_fixes import PRUNE_XPATHS, fix_html
