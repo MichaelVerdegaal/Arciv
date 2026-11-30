@@ -19,3 +19,10 @@ exit code and take no arguments; parse argv inside.
 `uv tool install -e .` keeps it editable so source changes apply without a
 reinstall. `uv sync` manages the project venv and lockfile for development
 work.
+
+## The system pip guard
+
+On Debian and Ubuntu system Python, `pip install` stops with
+`error: externally-managed-environment` (PEP 668). Don't reach for
+`--break-system-packages`; install tools with `uv tool install` or work in a
+venv.

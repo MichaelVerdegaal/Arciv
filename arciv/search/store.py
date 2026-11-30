@@ -95,11 +95,30 @@ class Store:
         for start in range(0, len(ids), _MAX_BATCH):
             self._collection.delete(ids=ids[start : start + _MAX_BATCH])
 
+    def get(self, ids: list[str]) -> tuple[list[str], list[str], list[dict]]:
+        """Fetch stored chunks by ID; IDs that are not stored are left out.
+
+        Returns:
+            Tuple of (ids, documents, metadatas), aligned with each other but
+            not necessarily in the order the IDs were given.
+        """
+        found: tuple[list[str], list[str], list[dict]] = ([], [], [])
+        for start in range(0, len(ids), _MAX_BATCH):
+            result = self._collection.get(
+                ids=ids[start : start + _MAX_BATCH],
+                include=["documents", "metadatas"],
+            )
+            found[0].extend(result["ids"])
+            # include= guarantees these keys at runtime; Chroma types them Optional.
+            found[1].extend(result["documents"])  # type: ignore[arg-type]
+            found[2].extend(result["metadatas"])  # type: ignore[arg-type]
+        return found
+
     def query(
         self,
         query_embeddings: np.ndarray,
         n_results: int,
-    ) -> tuple[list[list[str]], list[list[dict]], list[list[float]]]:
+    ) -> tuple[list[list[str]], list[list[str]], list[list[dict]], list[list[float]]]:
         """Query the collection for the nearest neighbors.
 
         Args:
@@ -107,7 +126,7 @@ class Store:
             n_results: Number of results to return.
 
         Returns:
-            Tuple of (documents, metadatas, distances).
+            Tuple of (ids, documents, metadatas, distances).
         """
         result = self._collection.query(
             query_embeddings=query_embeddings,
@@ -116,6 +135,7 @@ class Store:
         )
         # include= guarantees these keys at runtime; Chroma types them Optional.
         return (  # type: ignore[return-value]
+            result["ids"],
             result["documents"],
             result["metadatas"],
             result["distances"],

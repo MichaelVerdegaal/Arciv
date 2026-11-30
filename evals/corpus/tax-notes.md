@@ -20,3 +20,9 @@ Photograph every receipt the day it appears and drop it in the tagged
 folder; thermal paper fades to blank within a year. The bank export alone
 does not satisfy an audit — the invoice or receipt must show what was
 bought.
+
+## Nederlandse aangifte
+
+Voorlopige aanslag 2027 aangevraagd bij de Belastingdienst, zodat de
+inkomstenbelasting per maand wordt betaald in plaats van in een keer.
+Zelfstandigenaftrek geldt alleen bij minimaal 1225 uur per jaar.

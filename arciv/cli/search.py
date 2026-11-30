@@ -23,6 +23,7 @@ import typer
 from loguru import logger
 
 from arciv.search.constants import (
+    CANDIDATE_DEPTH,
     DEFAULT_COLLECTION,
     DEFAULT_DB_DIR,
     MODEL_DIR,
@@ -30,6 +31,7 @@ from arciv.search.constants import (
     ONNX_DATA_FILENAME,
     ONNX_FILENAME,
     TOKENIZER_FILENAME,
+    SearchMode,
 )
 
 from .output import (
@@ -44,6 +46,8 @@ from .output import (
 
 if TYPE_CHECKING:
     from arciv.search.embedder import OnnxEmbedder
+    from arciv.search.fts import FtsIndex
+    from arciv.search.retrieval import Candidate
 
 
 _INSTALL_HINT = 'Install the search extra with: uv tool install "arciv[search]"'
@@ -89,8 +93,8 @@ search_app = typer.Typer(
     name="search",
     no_args_is_help=True,
     help=(
-        "Local semantic search over your markdown. Results go to stdout; "
-        "logs and progress go to stderr."
+        "Local search over your markdown: semantic (vector) and keyword (BM25), "
+        "fused by default. Results go to stdout; logs and progress go to stderr."
     ),
 )
 
@@ -189,7 +193,10 @@ def index(
     embedder = _require_embedder()
 
     store = Store(DEFAULT_DB_DIR, collection)
-    files, chunks, pruned = index_directory(path, embedder, store, prune=not no_prune)
+    fts = _require_fts(collection)
+    files, chunks, pruned = index_directory(
+        path, embedder, store, fts, prune=not no_prune
+    )
     if files and recorded is None:
         write_root(DEFAULT_DB_DIR, collection, root)
 
@@ -230,7 +237,8 @@ def refresh(
     Each collection remembers the directory it was built from, so refresh
     re-walks that root and embeds only what changed - no path to retype.
     Only whole collections are refreshed; the incremental chunk diff means
-    unchanged files cost nothing.
+    unchanged files cost nothing. A collection indexed before keyword search
+    existed gets its keyword index filled from the vector index here.
     """
     from arciv.search.collections import read_roots
     from arciv.search.indexer import index_directory
@@ -276,7 +284,7 @@ def refresh(
     for name, root_path in targets:
         store = Store(DEFAULT_DB_DIR, name)
         files, chunks, pruned = index_directory(
-            root_path, embedder, store, prune=not no_prune
+            root_path, embedder, store, _require_fts(name), prune=not no_prune
         )
         if json_output():
             emit_json(
@@ -305,6 +313,16 @@ def query(
         str | None,
         typer.Option("--collection", help="Search only this collection (default: all)"),
     ] = None,
+    mode: Annotated[
+        SearchMode,
+        typer.Option(
+            "--mode",
+            help=(
+                "hybrid fuses vector and keyword rankings; vector is semantic "
+                "only; keyword is exact-term BM25 only (no model needed)"
+            ),
+        ),
+    ] = SearchMode.HYBRID,
     null: Annotated[
         bool,
         typer.Option(
@@ -320,8 +338,16 @@ def query(
     first) so it pipes straight into ``arciv extract -f -``, ``cat``, or an
     editor. ``-v`` prints ranked results with their text, each located as
     ``path:line``; ``--json`` emits JSONL with every field.
+
+    By default (``--mode hybrid``) the semantic and the keyword ranking are
+    fused, so exact names, identifiers and error strings are found as well as
+    paraphrases. In ``--json``, ``score`` is what results are sorted by (RRF,
+    cosine or BM25 by mode), ``confidence`` is the cosine similarity in percent
+    (null if the vector side did not return the chunk), and ``vector_rank`` /
+    ``keyword_rank`` are each retriever's rank (null if it did not return it).
     """
     from arciv.search.collections import read_roots, source_path
+    from arciv.search.retrieval import retrieve
     from arciv.search.store import Store
 
     if text == "-":
@@ -347,64 +373,72 @@ def query(
         _require_known_collection(collection, names)
         names = [collection]
 
-    embedder = _require_embedder()
-
     stores = {name: Store(DEFAULT_DB_DIR, name) for name in names}
     counts = {name: store.count() for name, store in stores.items()}
     if sum(counts.values()) == 0:
         logger.error("The index is empty. Run: arciv search index <path>")
         raise typer.Exit(EXIT_NOINPUT)
 
-    query_embedding = embedder.embed_query(text)
+    embedder = None if mode is SearchMode.KEYWORD else _require_embedder()
+    fts_indexes = {} if mode is SearchMode.VECTOR else _require_fts_indexes(counts)
 
-    # Query every collection and merge by distance; the same model embeds
-    # them all, so cosine distances are comparable across collections.
-    results: list[tuple[float, str, dict, str]] = []
-    for name, store in stores.items():
-        if counts[name] == 0:
-            continue
-        documents, metadatas, distances = store.query(query_embedding, limit)
-        results.extend(
-            (dist, doc, meta, name)
-            for doc, meta, dist in zip(
-                documents[0], metadatas[0], distances[0], strict=True
-            )
-        )
-    results.sort(key=lambda result: result[0])
-    results = results[:limit]
+    # The candidate list runs deeper than the limit: it is the list a
+    # reranker would reorder before the cut.
+    candidates = retrieve(
+        text,
+        mode,
+        stores,
+        fts_indexes,
+        embedder,
+        depth=max(limit, CANDIDATE_DEPTH),
+    )
+    results = candidates[:limit]
 
     roots = read_roots(DEFAULT_DB_DIR)
     if json_output():
-        for dist, doc, meta, name in results:
+        for result in results:
+            meta = result.metadata
             emit_json(
                 {
-                    "confidence": round(_confidence(dist), 2),
-                    "collection": name,
+                    "score": round(result.score, 4),
+                    "confidence": (
+                        round(_confidence(result.distance), 2)
+                        if result.distance is not None
+                        else None
+                    ),
+                    "vector_rank": result.vector_rank,
+                    "keyword_rank": result.keyword_rank,
+                    "collection": result.collection,
                     "source": meta["source"],
-                    "path": str(source_path(meta["source"], roots.get(name))),
+                    "path": str(
+                        source_path(meta["source"], roots.get(result.collection))
+                    ),
                     "line": meta.get("line"),
                     "heading": meta["heading"],
-                    "text": doc,
+                    "text": result.document,
                 }
             )
     elif verbosity():
-        for rank, (dist, doc, meta, name) in enumerate(results, start=1):
+        for rank, result in enumerate(results, start=1):
+            meta = result.metadata
             if rank > 1:
                 emit()
-            emit(f"[{rank}] confidence={_confidence(dist):.1f}%")
-            emit(f"    collection={name}")
-            path = source_path(meta["source"], roots.get(name))
+            emit(f"[{rank}] {_ranking_summary(result, mode)}")
+            emit(f"    collection={result.collection}")
+            path = source_path(meta["source"], roots.get(result.collection))
             emit(f"    path={_located(path, meta.get('line'))}")
             emit()
             # Chunks are stored with their heading breadcrumb prepended to the
             # text; drop it from the body so the heading shows once, above.
-            for line in _strip_breadcrumb(doc, meta["heading"]).splitlines():
+            for line in _strip_breadcrumb(
+                result.document, meta["heading"]
+            ).splitlines():
                 emit(f"  | {line}")
     else:
         # One full path per record, best match first: pipeable into xargs/cat.
         seen: set[Path] = set()
-        for _dist, _doc, meta, name in results:
-            path = source_path(meta["source"], roots.get(name))
+        for result in results:
+            path = source_path(result.metadata["source"], roots.get(result.collection))
             if path not in seen:
                 seen.add(path)
                 emit(str(path), null=null)
@@ -495,6 +529,22 @@ def _confidence(distance: float) -> float:
     return max(0.0, (1.0 - distance) * 100.0)
 
 
+def _ranking_summary(result: "Candidate", mode: SearchMode) -> str:
+    """Return the verbose header's scores: confidence, plus ranks or BM25 by mode."""
+    parts = []
+    if result.distance is not None:
+        parts.append(f"confidence={_confidence(result.distance):.1f}%")
+    if mode is SearchMode.HYBRID:
+        for name, rank in (
+            ("vector", result.vector_rank),
+            ("keyword", result.keyword_rank),
+        ):
+            parts.append(f"{name}=#{rank}" if rank is not None else f"{name}=-")
+    elif mode is SearchMode.KEYWORD:
+        parts.append(f"bm25={result.score:.2f}")
+    return " ".join(parts)
+
+
 def _located(path: Path, line: int | None) -> str:
     """Return a result's path, suffixed with ``:LINE`` when the index has one.
 
@@ -548,6 +598,36 @@ def _require_known_collection(collection: str, known_names: list[str]) -> None:
         known = ", ".join(known_names) or "none"
         logger.error(f"Unknown collection {collection!r} (known: {known}).")
         raise typer.Exit(EXIT_USAGE)
+
+
+def _require_fts(collection: str) -> "FtsIndex":
+    """Open a collection's keyword index, or exit when SQLite lacks FTS5."""
+    from arciv.search.fts import FtsIndex, FtsUnavailableError
+
+    try:
+        return FtsIndex(DEFAULT_DB_DIR, collection)
+    except FtsUnavailableError as exc:
+        logger.error(str(exc))
+        raise typer.Exit(EXIT_UNAVAILABLE) from None
+
+
+def _require_fts_indexes(chroma_counts: dict[str, int]) -> dict[str, "FtsIndex"]:
+    """Open the keyword index of each collection, warning where it lags Chroma.
+
+    An index built before keyword search existed, or one whose last run died
+    between the two writes, has a keyword index out of step with Chroma until
+    the next index/refresh brings it in line.
+    """
+    fts_indexes = {name: _require_fts(name) for name in chroma_counts}
+    for name, fts in fts_indexes.items():
+        keyword_count = fts.count()
+        if keyword_count != chroma_counts[name]:
+            logger.warning(
+                f"Keyword index for {name!r} holds {keyword_count} of "
+                f"{chroma_counts[name]} chunks. Run 'arciv search refresh' to "
+                "bring it in line."
+            )
+    return fts_indexes
 
 
 def _require_embedder() -> "OnnxEmbedder":

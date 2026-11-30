@@ -17,6 +17,7 @@ from typer.testing import CliRunner
 
 import arciv.cli.cli as cli_module
 import arciv.cli.search as search_module
+import arciv.search.fts as fts_module
 from arciv.cli import output
 from arciv.cli.output import (
     EXIT_DATAERR,
@@ -25,6 +26,7 @@ from arciv.cli.output import (
     EXIT_UNAVAILABLE,
     EXIT_USAGE,
 )
+from arciv.search.fts import FtsIndex
 from arciv.search.indexer import index_directory
 
 
@@ -588,7 +590,132 @@ def test_refresh_prunes_deleted_files(
 def test_index_directory_keeps_stdout_clean(
     tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
-    (tmp_path / "a.md").write_text("# Title\n\nhello world\n", encoding="utf-8")
-    files, chunks, pruned = index_directory(tmp_path, _FakeEmbedder(), _FakeStore())
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "a.md").write_text("# Title\n\nhello world\n", encoding="utf-8")
+    fts = FtsIndex(tmp_path / "db", "test")
+    files, chunks, pruned = index_directory(notes, _FakeEmbedder(), _FakeStore(), fts)
     assert (files, chunks, pruned) == (1, 1, 0)
     assert capsys.readouterr().out == ""
+
+
+def _index_two_notes(runner: CliRunner, search_env: Path) -> Path:
+    notes = search_env / "notes"
+    notes.mkdir()
+    (notes / "keymap.md").write_text(
+        "# Keymap\n\nStart with TAPPING_TERM 200 and lower it.\n", encoding="utf-8"
+    )
+    (notes / "bread.md").write_text(
+        "# Bread\n\nCold-proof the loaves overnight.\n", encoding="utf-8"
+    )
+    assert _search(runner, "index", str(notes)).exit_code == EXIT_OK
+    return notes
+
+
+def test_query_is_hybrid_by_default_and_json_carries_both_ranks(
+    runner: CliRunner, search_env: Path, fake_embedder: _FakeEmbedder
+) -> None:
+    notes = _index_two_notes(runner, search_env)
+
+    # The fake embedder ranks every chunk the same; the exact term decides.
+    plain = _search(runner, "query", "TAPPING_TERM", "-k", "1")
+    assert plain.stdout.splitlines() == [str(notes.resolve() / "keymap.md")]
+
+    hybrid = _search(runner, "query", "TAPPING_TERM", "--json")
+    records = [json.loads(line) for line in hybrid.stdout.splitlines()]
+    assert records[0]["source"] == "keymap.md"
+    assert records[0]["keyword_rank"] == 1
+    assert records[0]["vector_rank"] is not None
+    assert records[0]["confidence"] is not None  # the vector side saw it
+    assert records[0]["score"] > records[1]["score"]
+    assert records[1]["keyword_rank"] is None  # bread.md has no such term
+
+
+def test_keyword_mode_needs_no_model_and_reports_no_confidence(
+    runner: CliRunner,
+    search_env: Path,
+    fake_embedder: _FakeEmbedder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _index_two_notes(runner, search_env)
+
+    def no_model() -> None:
+        raise AssertionError("keyword mode must not load the embedding model")
+
+    monkeypatch.setattr(search_module, "_load_embedder", no_model)
+    result = _search(runner, "query", "tapping_term", "--mode", "keyword", "--json")
+    assert result.exit_code == EXIT_OK
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [r["source"] for r in records] == ["keymap.md"]
+    assert records[0]["confidence"] is None
+    assert records[0]["vector_rank"] is None
+
+    verbose = _search(runner, "query", "tapping_term", "--mode", "keyword", "-v")
+    assert "[1] bm25=" in verbose.stdout
+
+
+def test_vector_mode_keeps_the_old_ranking(
+    runner: CliRunner, search_env: Path, fake_embedder: _FakeEmbedder
+) -> None:
+    _index_two_notes(runner, search_env)
+    result = _search(runner, "query", "TAPPING_TERM", "--mode", "vector", "--json")
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert len(records) == 2
+    assert all(r["keyword_rank"] is None for r in records)
+    assert [r["vector_rank"] for r in records] == [1, 2]
+
+
+def test_old_index_warns_until_refresh_backfills_the_keyword_index(
+    runner: CliRunner, search_env: Path, fake_embedder: _FakeEmbedder
+) -> None:
+    notes = _index_two_notes(runner, search_env)
+    # An index from before keyword search: Chroma only.
+    (search_env / "search-home" / "db" / "keyword.sqlite3").unlink()
+
+    stale = _search(runner, "query", "TAPPING_TERM", "--mode", "keyword")
+    assert stale.exit_code == EXIT_OK
+    assert stale.stdout == ""
+    assert "Keyword index for 'microrag' holds 0 of 2 chunks" in stale.stderr
+    assert "arciv search refresh" in stale.stderr
+
+    assert _search(runner, "refresh").exit_code == EXIT_OK
+
+    fixed = _search(runner, "query", "TAPPING_TERM", "--mode", "keyword")
+    assert fixed.stdout.splitlines() == [str(notes.resolve() / "keymap.md")]
+    assert "Keyword index for" not in fixed.stderr
+
+
+def test_missing_fts5_fails_cleanly_but_vector_mode_works(
+    runner: CliRunner,
+    search_env: Path,
+    fake_embedder: _FakeEmbedder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notes = _index_two_notes(runner, search_env)
+    monkeypatch.setattr(
+        fts_module,
+        "_FTS5_PROBE_SQL",
+        "CREATE VIRTUAL TABLE temp.fts5_probe USING no_such_fts(text)",
+    )
+
+    reindex = _search(runner, "index", str(notes))
+    assert reindex.exit_code == EXIT_UNAVAILABLE
+    assert "FTS5" in reindex.stderr
+    assert "Traceback" not in reindex.stderr
+
+    hybrid = _search(runner, "query", "anything")
+    assert hybrid.exit_code == EXIT_UNAVAILABLE
+    assert "--mode vector" in hybrid.stderr
+
+    vector = _search(runner, "query", "anything", "--mode", "vector")
+    assert vector.exit_code == EXIT_OK
+    assert vector.stdout
+
+
+def test_query_help_documents_the_mode_flag(
+    runner: CliRunner, search_env: Path
+) -> None:
+    result = _search(runner, "query", "--help")
+    assert result.exit_code == EXIT_OK
+    for word in ("--mode", "hybrid", "vector", "keyword"):
+        assert word in result.output

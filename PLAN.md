@@ -52,7 +52,33 @@ HTML on disk with SQLite tracking pipeline state. Chroma-as-document-store was c
 rejected: no blob/image storage, only flat metadata filters (no joins/aggregates for `list
 --domain`, `status`, `prune`), and it would force chromadb into the core dependencies.
 
+Hybrid keyword search (shipped): dense retrieval misses exact terms (names, identifiers, error
+strings, version numbers), so a SQLite FTS5 BM25 index sits next to Chroma in the search DB dir
+(`keyword.sqlite3`, stdlib `sqlite3`, no new dependency). It covers the search index only, not the
+archive DB. Locked pieces:
+- Same content-addressed chunk IDs as Chroma, written in the same places in the indexer, per
+  collection (one table with a collection column, so BM25 statistics are shared and scores compare
+  across collections).
+- Chroma is the reference: every write goes to Chroma first. Each `index`/`refresh` starts by
+  making the keyword index hold exactly Chroma's IDs, copying missing chunks from Chroma (which
+  stores the text). That backfills indexes built before keyword search and repairs a run that died
+  between the two writes. Both indexes stay derived data.
+- Tokenizer `porter unicode61 remove_diacritics 2`. Plain unicode61 made hybrid rank worse than
+  vector-only on the paraphrase evals (backups never matched backup). Porter is English-only; on the
+  20k most frequent Dutch words it mostly merges real inflections (oude/oud, gebruikte/gebruikt) and
+  some unrelated words (kans/kan, zes/ze, mens/men). Changing the tokenizer drops the keyword
+  tables, and the next `index`/`refresh` rebuilds them from Chroma.
+- Query terms are quoted one by one (FTS5 syntax is inert) and ORed.
+- Fusion is reciprocal rank fusion, k=60, over the top 50 of each retriever. No score calibration;
+  k made no difference on the evals. `--mode hybrid|vector|keyword` (hybrid is the default);
+  keyword mode needs no model. `retrieve()` in `arciv/search/retrieval.py` returns the fused
+  candidate list deeper than `--limit`, which is where a reranker plugs in.
+- FTS5 is checked at runtime with a clear error. Linux is verified; the Windows smoke job runs the
+  same check.
+
 Follow-ups, deliberately out of the merge:
+- A cross-encoder reranker over `retrieve()`'s candidates (ONNX, same stack as the embedder).
+- FTS5 over the archive DB itself (titles, URLs, domains), separate from the search index.
 - Auto-indexing: `arciv get` feeding archived markdown into the search index, or `arciv search`
   defaulting to the archive dir. The natural next step once the seam settles.
 - The default collection is still named `microrag`; renaming it would orphan existing indexes, so it
@@ -67,8 +93,6 @@ Follow-ups, deliberately out of the merge:
 - Image archiving: a branch saves images and inlines markdown links to them, parked because it added
   an obscene amount of code for reading material where the text is the point. If revisited, do it as
   response interception in the same `StealthyFetcher` pass, not a second urllib round-trip.
-- FTS5 keyword search over the archive: still open (zero new dependencies, complementary to the
-  semantic search that shipped above). Only once the exact-keyword gap is actually felt.
 - Wayback Machine fallback for paywalled content.
 - Automatic re-scraping of updated pages.
 - `arciv show`: a read-only viewer that renders a page's markdown to a pager or browser, if a viewer

@@ -6,6 +6,12 @@ re-indexing embeds only chunks whose IDs are new and deletes the ones that
 disappeared. Embedding runs over windows of FLUSH_CHUNKS new chunks pooled
 across files, so small files no longer produce under-filled inference
 batches and memory stays bounded no matter how large the corpus is.
+
+The FTS5 keyword index follows Chroma: every write goes to Chroma first and
+then to the keyword index with the same chunk IDs. Each run starts by
+bringing the keyword index in line with Chroma, which backfills an index
+built before keyword search existed and repairs a run that died between the
+two writes.
 """
 
 import hashlib
@@ -18,6 +24,7 @@ from loguru import logger
 
 from .chunker import chunk_markdown
 from .embedder import OnnxEmbedder
+from .fts import FtsIndex
 from .store import Store
 
 _FETCHER = FileFetcher()
@@ -44,15 +51,17 @@ def index_directory(
     path: Path,
     embedder: OnnxEmbedder,
     store: Store,
+    fts: FtsIndex,
     *,
     prune: bool = True,
 ) -> tuple[int, int, int]:
-    """Index all *.md files under path into the store.
+    """Index all *.md files under path into the store and the keyword index.
 
     Args:
         path: Root directory to walk.
         embedder: Initialized embedder.
         store: Initialized store.
+        fts: Keyword index for the same collection as the store.
         prune: Delete chunks whose source file no longer exists under path
             (default; never happens when the walk finds no files at all).
 
@@ -73,6 +82,7 @@ def index_directory(
 
     # One store round trip for the whole diff instead of one get per file.
     existing_by_source = store.ids_by_source()
+    _sync_fts(store, fts, existing_by_source)
 
     # Embedding and writes run over windows of new chunks pooled across
     # files: inference batches stay full regardless of file sizes, unchanged
@@ -91,10 +101,10 @@ def index_directory(
         pending.append(plan)
         pending_chunks += len(plan.new_texts)
         if pending_chunks >= FLUSH_CHUNKS:
-            written += _flush(pending, embedder, store)
+            written += _flush(pending, embedder, store, fts)
             pending = []
             pending_chunks = 0
-    written += _flush(pending, embedder, store)
+    written += _flush(pending, embedder, store, fts)
 
     pruned = 0
     if prune:
@@ -103,33 +113,69 @@ def index_directory(
         for source in stale_sources:
             pruned += len(existing_by_source[source])
             logger.info(f"Pruned {source}: {len(existing_by_source[source])} chunks")
-        store.delete(
-            [
-                chunk_id
-                for source in stale_sources
-                for chunk_id in existing_by_source[source]
-            ]
-        )
+        pruned_ids = [
+            chunk_id
+            for source in stale_sources
+            for chunk_id in existing_by_source[source]
+        ]
+        store.delete(pruned_ids)
+        fts.delete(pruned_ids)
     return indexed, written, pruned
 
 
-def _flush(plans: list[_FilePlan], embedder: OnnxEmbedder, store: Store) -> int:
+def _sync_fts(
+    store: Store, fts: FtsIndex, existing_by_source: dict[str, list[str]]
+) -> None:
+    """Make the keyword index hold exactly the chunk IDs Chroma holds.
+
+    Chroma is the reference because it is always written first. Chunks the
+    keyword index lacks are copied from Chroma, which stores their text, in
+    FLUSH_CHUNKS windows to bound memory; chunks only the keyword index has
+    are dropped.
+    """
+    chroma_ids = {chunk_id for ids in existing_by_source.values() for chunk_id in ids}
+    fts_ids = fts.ids()
+
+    missing = sorted(chroma_ids - fts_ids)
+    for start in range(0, len(missing), FLUSH_CHUNKS):
+        ids, documents, metadatas = store.get(missing[start : start + FLUSH_CHUNKS])
+        fts.upsert(ids, documents, metadatas)
+    if missing:
+        logger.info(f"Keyword index: backfilled {len(missing)} chunk(s) from Chroma")
+
+    extra = sorted(fts_ids - chroma_ids)
+    fts.delete(extra)
+    if extra:
+        logger.info(
+            f"Keyword index: dropped {len(extra)} chunk(s) Chroma no longer has"
+        )
+
+
+def _flush(
+    plans: list[_FilePlan], embedder: OnnxEmbedder, store: Store, fts: FtsIndex
+) -> int:
     """Embed the pending plans' new chunks and write the window in one upsert.
 
     Chroma pays a fixed transaction cost per call, so one upsert (and one
-    delete) per window beats one per file by a wide margin.
+    delete) per window beats one per file by a wide margin. The keyword index
+    gets the same IDs right after each Chroma write.
     """
     new_texts = [text for plan in plans for text in plan.new_texts]
     embeddings = embedder.embed_documents(new_texts)
 
     if new_texts:
+        new_ids = [chunk_id for plan in plans for chunk_id in plan.new_ids]
+        new_metadatas = [meta for plan in plans for meta in plan.new_metadatas]
         store.upsert(
-            ids=[chunk_id for plan in plans for chunk_id in plan.new_ids],
+            ids=new_ids,
             embeddings=embeddings,
             documents=new_texts,
-            metadatas=[meta for plan in plans for meta in plan.new_metadatas],
+            metadatas=new_metadatas,
         )
-    store.delete([chunk_id for plan in plans for chunk_id in plan.stale_ids])
+        fts.upsert(new_ids, new_texts, new_metadatas)
+    stale_ids = [chunk_id for plan in plans for chunk_id in plan.stale_ids]
+    store.delete(stale_ids)
+    fts.delete(stale_ids)
 
     for plan in plans:
         _log_plan(plan)

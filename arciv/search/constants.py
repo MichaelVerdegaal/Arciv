@@ -4,6 +4,7 @@ The data home (model files and vector index) is resolved by ``arciv.settings``
 so search shares the archive's data directory; see ``SEARCH_HOME`` there.
 """
 
+from enum import StrEnum
 from pathlib import Path
 
 from arciv.settings import SEARCH_HOME
@@ -33,3 +34,28 @@ EMBEDDING_DIM: int = 768
 # no --collection is given, so single-source setups never see the concept.
 DEFAULT_COLLECTION: str = "microrag"
 VECTOR_SPACE: dict[str, str] = {"hnsw:space": "cosine"}
+
+# Keyword (BM25) index: one SQLite FTS5 file next to Chroma's files in the DB
+# dir, shared by all collections. Porter stemming over unicode61: without it,
+# hybrid ranked worse than vector-only on the paraphrase evals (plural and
+# verb forms such as backups/backup never matched). Porter is English-only;
+# on Dutch it mostly merges real inflections (oude/oud, gebruikte/gebruikt)
+# but also some unrelated words (kans/kan, zes/ze, mens/men), which only
+# weakens those words on the keyword side. Changing this rebuilds the keyword
+# index from Chroma on the next index/refresh.
+FTS_FILENAME: str = "keyword.sqlite3"
+FTS_TOKENIZER: str = "porter unicode61 remove_diacritics 2"
+
+# Hybrid retrieval: each retriever contributes its top CANDIDATE_DEPTH chunks,
+# fused with reciprocal rank fusion (score = sum of 1 / (RRF_K + rank)).
+# k=60 is the value from the original RRF paper and needs no tuning per corpus.
+CANDIDATE_DEPTH: int = 50
+RRF_K: int = 60
+
+
+class SearchMode(StrEnum):
+    """Which retrievers `arciv search query` runs."""
+
+    HYBRID = "hybrid"
+    VECTOR = "vector"
+    KEYWORD = "keyword"
