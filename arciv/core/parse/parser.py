@@ -1,9 +1,17 @@
 """HTML to Markdown conversion using trafilatura."""
 
 import re
+import warnings
 from dataclasses import dataclass
 
-from trafilatura import extract
+# trafilatura 2.4 probes urllib3's SOCKS support at import time, which emits a
+# DependencyWarning on stderr when PySocks is missing. Arciv never downloads
+# through trafilatura, so the SOCKS proxy path is irrelevant here.
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", message="SOCKS support in urllib3")
+    from trafilatura import extract
+    from trafilatura import extract_metadata as trafilatura_metadata
+    from trafilatura.deduplication import LRUCache
 
 from .clean_markdown import clean_markdown
 from .html_fixes import PRUNE_XPATHS, fix_html
@@ -48,7 +56,9 @@ def html_to_markdown(html_content: str, strip_code: bool = True) -> str | None:
     """Convert HTML content to Markdown using trafilatura.
 
     Tables are kept, links are dropped, and duplicate content is removed, with
-    extraction tuned for precision over recall.
+    extraction tuned for precision over recall. Deduplication uses a fresh
+    cache per call, so repeated text is only dropped within this page, never
+    because an earlier page (or an earlier pass over this page) contained it.
 
     Args:
         html_content: Raw HTML string to convert.
@@ -71,29 +81,29 @@ def html_to_markdown(html_content: str, strip_code: bool = True) -> str | None:
         output_format="markdown",
         include_tables=True,
         include_links=False,
-        deduplicate=True,
+        deduplicate=LRUCache(),
         favor_precision=True,
         prune_xpath=prune_xpath,
     )
 
 
 def extract_metadata(html_content: str) -> tuple[str | None, str | None]:
-    """Extract the page title from the HTML ``<title>`` tag.
+    """Extract the page title and author.
 
-    Title is read straight from the ``<title>`` tag. Author is not extracted
-    (always None): trafilatura only fills in author when explicitly asked to
-    parse metadata (``with_metadata=True``), which costs a second full-document
-    parse the archive doesn't otherwise need, so we skip it rather than pay for
-    a field we don't store.
+    Title is read straight from the ``<title>`` tag. Author comes from
+    trafilatura's metadata extraction (meta tags, JSON-LD, bylines), which
+    parses the document a second time. That roughly doubles the parse cost of
+    a page (about 10 ms), accepted for the better metadata.
 
     Args:
         html_content: Raw HTML string.
 
     Returns:
-        Tuple of (title, author). Title is None if no ``<title>`` tag is
-        present; author is always None.
+        Tuple of (title, author). Either is None when not found.
     """
-    return _title_from_tag(html_content), None
+    # extensive=False keeps htmldate's date search shallow; the date is unused
+    metadata = trafilatura_metadata(html_content, extensive=False)
+    return _title_from_tag(html_content), metadata.author
 
 
 def _title_from_tag(html_content: str) -> str | None:

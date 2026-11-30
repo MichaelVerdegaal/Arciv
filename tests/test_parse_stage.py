@@ -10,8 +10,8 @@ from arciv.core.pipeline.parse_pipeline import parse_pending
 def _make_html(tag: str) -> str:
     """Build article HTML with varied, unique prose.
 
-    trafilatura deduplicates repeated text and caches content across calls,
-    so each test needs distinct, non-repetitive paragraphs.
+    trafilatura deduplicates repeated text within a page, so the paragraphs
+    must not repeat.
     """
     paragraphs = "".join(
         f"<p>Paragraph {i} of the {tag} article covers archival topic number "
