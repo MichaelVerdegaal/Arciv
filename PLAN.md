@@ -85,9 +85,10 @@ the query answers in retrieval order. Locked pieces:
   only, no new dependency. Downloaded by `arciv search download` into its own folder under
   `SEARCH_HOME/model`. Output is one logit per pair, query first; the score is its sigmoid (0-1).
 - Chosen over `cross-encoder/ms-marco-MiniLM-L6-v2` (English-only: Dutch probe MRR 0.75 against
-  1.0), `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` int8 (lowered paraphrase MRR to 0.97),
-  `mxbai-rerank-xsmall-v1` (English-only), `bge-reranker-base` int8 (weaker on Dutch) and
-  `bge-reranker-v2-m3` int8 (over 1 s per query on the tiny eval corpus alone).
+  0.95), `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` int8 (lowered paraphrase MRR to 0.97),
+  `mxbai-rerank-xsmall-v1` int8 and `bge-reranker-base` int8 (both lowered paraphrase MRR to 0.98
+  and were weaker on Dutch) and `bge-reranker-v2-m3` int8 (1.45 s to score 30 chunks of the tiny
+  eval corpus alone).
   `jina-reranker-v2-base-multilingual` is CC-BY-NC, so it was not tested. The gte fp32 export
   took 4x as long as int8; it matched int8 on the committed sets and ranked one more of the 14
   Dutch probe queries first.
