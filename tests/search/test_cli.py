@@ -43,6 +43,13 @@ class _FakeEmbedder:
         return self.embed_documents([text])
 
 
+class _FakeReranker:
+    """Prefers the bread note whatever the query, to disagree with retrieval."""
+
+    def score(self, query: str, passages: list[str]) -> np.ndarray:
+        return np.array([float("loaves" in p) for p in passages], dtype=np.float32)
+
+
 class _FakeStore:
     def upsert(self, ids, embeddings, documents, metadatas) -> None:
         pass
@@ -70,6 +77,7 @@ def search_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
     home = tmp_path / "search-home"
     monkeypatch.setattr(search_module, "MODEL_DIR", home / "model")
+    monkeypatch.setattr(search_module, "RERANK_MODEL_DIR", home / "model" / "reranker")
     monkeypatch.setattr(search_module, "DEFAULT_DB_DIR", home / "db")
 
     def fake_configure(
@@ -93,6 +101,13 @@ def fake_embedder(monkeypatch: pytest.MonkeyPatch) -> _FakeEmbedder:
     embedder = _FakeEmbedder()
     monkeypatch.setattr(search_module, "_load_embedder", lambda: embedder)
     return embedder
+
+
+@pytest.fixture
+def fake_reranker(monkeypatch: pytest.MonkeyPatch) -> _FakeReranker:
+    reranker = _FakeReranker()
+    monkeypatch.setattr(search_module, "_load_reranker", lambda: reranker)
+    return reranker
 
 
 def _search(runner: CliRunner, *args: str, **kwargs):
@@ -157,6 +172,7 @@ def test_status_plain_output_is_tab_separated(
     result = _search(runner, "status")
     assert result.exit_code == EXIT_OK
     assert "model_present\tfalse" in result.stdout
+    assert "reranker_present\tfalse" in result.stdout
     assert "collections_count\t0" in result.stdout
     assert "chunks\t0" in result.stdout
 
@@ -723,5 +739,91 @@ def test_query_help_documents_the_mode_flag(
     # Rich colors the help when it detects CI (GITHUB_ACTIONS), splitting
     # "--mode" into separately styled pieces.
     plain = ANSI_ESCAPE_RE.sub("", result.output)
-    for word in ("--mode", "hybrid", "vector", "keyword"):
+    for word in ("--mode", "hybrid", "vector", "keyword", "--no-rerank"):
         assert word in plain
+
+
+def test_reranker_reorders_and_json_reports_both_ranks(
+    runner: CliRunner,
+    search_env: Path,
+    fake_embedder: _FakeEmbedder,
+    fake_reranker: _FakeReranker,
+) -> None:
+    notes = _index_two_notes(runner, search_env)
+
+    # Retrieval ranks keymap.md first on the exact term; the reranker overrules.
+    result = _search(runner, "query", "TAPPING_TERM", "--json")
+    assert result.exit_code == EXIT_OK
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [r["source"] for r in records] == ["bread.md", "keymap.md"]
+    assert [r["retrieval_rank"] for r in records] == [2, 1]
+    assert [r["rerank_score"] for r in records] == [1.0, 0.0]
+    assert records[1]["keyword_rank"] == 1  # retrieval fields are unchanged
+
+    plain = _search(runner, "query", "TAPPING_TERM", "-k", "1")
+    assert plain.stdout.splitlines() == [str(notes.resolve() / "bread.md")]
+
+    verbose = _search(runner, "query", "TAPPING_TERM", "-v")
+    assert "[1] rerank=1.00 (was #2)" in verbose.stdout
+
+
+def test_no_rerank_keeps_retrieval_order_without_loading_the_model(
+    runner: CliRunner,
+    search_env: Path,
+    fake_embedder: _FakeEmbedder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _index_two_notes(runner, search_env)
+
+    def no_model() -> None:
+        raise AssertionError("--no-rerank must not load the reranker")
+
+    monkeypatch.setattr(search_module, "_load_reranker", no_model)
+    result = _search(runner, "query", "TAPPING_TERM", "--no-rerank", "--json")
+    assert result.exit_code == EXIT_OK
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert records[0]["source"] == "keymap.md"
+    assert [r["retrieval_rank"] for r in records] == [1, 2]
+    assert all(r["rerank_score"] is None for r in records)
+
+
+def test_missing_reranker_model_logs_a_hint_and_still_answers(
+    runner: CliRunner, search_env: Path, fake_embedder: _FakeEmbedder
+) -> None:
+    notes = _index_two_notes(runner, search_env)
+
+    result = _search(runner, "query", "TAPPING_TERM", "-k", "1")
+    assert result.exit_code == EXIT_OK
+    assert result.stdout.splitlines() == [str(notes.resolve() / "keymap.md")]
+    hints = [line for line in result.stderr.splitlines() if "Reranker model" in line]
+    assert len(hints) == 1
+    assert "arciv search download" in hints[0]
+
+
+def test_download_fetches_both_models_into_their_own_folders(
+    runner: CliRunner, search_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict] = []
+
+    def _record(**kwargs) -> str:
+        calls.append(kwargs)
+        return str(Path(kwargs["local_dir"]) / kwargs["filename"])
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", _record)
+    result = _search(runner, "download", "--json")
+    assert result.exit_code == EXIT_OK
+
+    home = search_env / "search-home" / "model"
+    reranker_calls = [c for c in calls if c["local_dir"] == home / "reranker"]
+    assert {c["filename"] for c in reranker_calls} == {
+        "tokenizer.json",
+        search_module.RERANK_ONNX_FILENAME,
+    }
+    # The reranker comes from a conversion repo, so it is pinned to a commit.
+    assert all(
+        c["revision"] == search_module.RERANK_MODEL_REVISION for c in reranker_calls
+    )
+    assert any(c["local_dir"] == home for c in calls)  # the embedder, as before
+    assert json.loads(result.stdout)["reranker_dir"] == str(
+        (home / "reranker").resolve()
+    )

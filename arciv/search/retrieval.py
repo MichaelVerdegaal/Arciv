@@ -1,8 +1,8 @@
 """Vector, keyword and hybrid retrieval over the search index.
 
 ``retrieve`` is the single entry point for the CLI and the evals. It returns a
-ranked candidate list that is deeper than any result limit, so a later stage
-(a reranker) can reorder it before the caller cuts it to size.
+ranked candidate list that is deeper than any result limit, so ``rerank`` can
+reorder its head with a cross-encoder before the caller cuts it to size.
 
 Hybrid mode fuses the vector and keyword rankings with reciprocal rank fusion
 (RRF). RRF uses only ranks, so cosine distances and BM25 scores never need to
@@ -12,9 +12,10 @@ be put on one scale.
 from collections.abc import Hashable
 from dataclasses import dataclass, replace
 
-from .constants import CANDIDATE_DEPTH, RRF_K, SearchMode
+from .constants import CANDIDATE_DEPTH, RERANK_DEPTH, RRF_K, SearchMode
 from .embedder import OnnxEmbedder
 from .fts import FtsIndex
+from .reranker import Reranker
 from .store import Store
 
 
@@ -35,6 +36,10 @@ class Candidate:
     keyword_rank: int | None = None
     # Cosine distance, when the vector retriever returned the chunk.
     distance: float | None = None
+    # 1-based position in retrieve()'s list, kept when rerank() reorders it.
+    retrieval_rank: int | None = None
+    # Cross-encoder relevance (0-1); None when the chunk was not reranked.
+    rerank_score: float | None = None
 
 
 def reciprocal_rank_fusion[K: Hashable](
@@ -88,14 +93,54 @@ def retrieve(
         ValueError: If a mode that embeds the query gets no embedder.
     """
     if mode is SearchMode.KEYWORD:
-        return _keyword_ranking(text, fts_indexes, depth)
-    if embedder is None:
+        candidates = _keyword_ranking(text, fts_indexes, depth)
+    elif embedder is None:
         raise ValueError(f"{mode.value} retrieval needs an embedder")
-    vector = _vector_ranking(text, stores, embedder, depth)
-    if mode is SearchMode.VECTOR:
-        return vector
+    elif mode is SearchMode.VECTOR:
+        candidates = _vector_ranking(text, stores, embedder, depth)
+    else:
+        candidates = _fuse(
+            _vector_ranking(text, stores, embedder, depth),
+            _keyword_ranking(text, fts_indexes, depth),
+            depth,
+        )
+    for rank, candidate in enumerate(candidates, start=1):
+        candidate.retrieval_rank = rank
+    return candidates
 
-    keyword = _keyword_ranking(text, fts_indexes, depth)
+
+def rerank(
+    text: str,
+    candidates: list[Candidate],
+    reranker: Reranker,
+    depth: int = RERANK_DEPTH,
+) -> list[Candidate]:
+    """Reorder the top ``depth`` candidates by cross-encoder relevance.
+
+    The reranker reads each chunk as stored, heading breadcrumb included:
+    keeping it scored better on the evals than the bare body. Candidates past
+    ``depth`` follow the reranked head in retrieval order, without a rerank
+    score. Equal scores keep retrieval order.
+
+    Args:
+        text: The query text.
+        candidates: ``retrieve``'s list, best first.
+        reranker: Cross-encoder that scores (query, chunk) pairs.
+        depth: How many of the top candidates to rescore.
+
+    Returns:
+        The same candidates, head reordered, with ``rerank_score`` set on it.
+    """
+    head, tail = candidates[:depth], candidates[depth:]
+    scores = reranker.score(text, [c.document for c in head])
+    order = sorted(range(len(head)), key=lambda i: -scores[i])
+    return [replace(head[i], rerank_score=float(scores[i])) for i in order] + tail
+
+
+def _fuse(
+    vector: list[Candidate], keyword: list[Candidate], depth: int
+) -> list[Candidate]:
+    """Fuse the vector and keyword rankings with RRF, keeping both ranks."""
     # Chunk IDs are content-addressed per collection, so two collections can
     # hold the same ID; the collection is part of the key.
     vector_by_key = {(c.collection, c.chunk_id): c for c in vector}

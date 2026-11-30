@@ -52,6 +52,22 @@ FTS_TOKENIZER: str = "porter unicode61 remove_diacritics 2"
 CANDIDATE_DEPTH: int = 50
 RRF_K: int = 60
 
+# Cross-encoder reranker over the top of retrieve()'s list. gte-multilingual
+# handles Dutch and English; the int8 export is about 4x faster on CPU than
+# fp32 and scores the same on the committed evals. onnx-community is a
+# conversion repo, not the model author's, so the download is pinned to the
+# commit that was evaluated. Each model gets its own folder under MODEL_DIR
+# (the embedder predates this and sits at its root).
+RERANK_MODEL_ID: str = "onnx-community/gte-multilingual-reranker-base"
+RERANK_MODEL_REVISION: str = "ee64367e35a2db0da46bb6497e13a18f8bd585cb"
+RERANK_MODEL_DIR: Path = MODEL_DIR / "gte-multilingual-reranker-base"
+RERANK_ONNX_FILENAME: str = "onnx/model_int8.onnx"
+# Rerank depth, measured at 10/20/30/50: the committed query sets reach MRR
+# 1.0 from depth 10 on; a Dutch probe set kept gaining to 30 (0.89 at 20, 0.95
+# at 30), and 50 added 0.01 for 70% more time.
+RERANK_DEPTH: int = 30
+RERANK_MAX_TOKENS: int = 512
+
 
 class SearchMode(StrEnum):
     """Which retrievers `arciv search query` runs."""
