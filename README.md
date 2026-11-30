@@ -179,13 +179,14 @@ arciv list -n 0 --null | xargs -0 -n1 echo
 
 ## Search
 
-Semantic search over your markdown is an optional extra, so a plain `arciv` install stays light.
-Install it with the `search` extra:
+Search over your markdown is an optional extra, so a plain `arciv` install stays light. It combines
+semantic (vector) search, which finds paraphrases, with keyword (BM25) search, which finds exact
+names, identifiers, error strings and version numbers. Install it with the `search` extra:
 
 ```bash
 uv tool install "arciv[search]"
 arciv search download                 # one-time embedding-model fetch (the only networked step)
-arciv search index ~/vault/notes      # chunk + embed every *.md under a directory
+arciv search index ~/vault/notes      # chunk + embed + keyword-index every *.md under a directory
 arciv search query "onnx throughput"  # top matches across everything indexed
 ```
 
@@ -199,14 +200,38 @@ arciv search query "vector databases" | arciv extract -f - | arciv get -
 `-v` prints the matching passages themselves, each headed by the `path:line` where it starts, and
 `--json` emits the same records as JSONL.
 
+`--mode` picks the retrievers. `hybrid` (the default) fuses the vector and the keyword ranking with
+reciprocal rank fusion; `vector` is semantic only; `keyword` is BM25 only and needs no model. Use the
+single modes to see why a result ranked where it did.
+
+```bash
+arciv search query "ORA-12541" --mode keyword
+arciv search query "why did the nightly job fail" --mode vector
+```
+
+Each `--json` record has:
+
+- `score`: what the results are sorted by, higher is better. The RRF score in hybrid mode, cosine
+  similarity in vector mode, BM25 relevance in keyword mode. Only compare scores within one query
+  and mode.
+- `confidence`: cosine similarity as a 0-100 percentage, or `null` when the vector side did not
+  return the chunk (always `null` in keyword mode).
+- `vector_rank`, `keyword_rank`: the chunk's 1-based rank in each retriever's list, or `null` when
+  that retriever did not return it.
+- `collection`, `source`, `path`, `line`, `heading`, `text`: where the chunk is and what it says.
+
 `arciv search refresh` re-indexes each collection from the root it was built from, `arciv search
 status` shows where the model and index live plus per-collection counts, and `arciv search
 collections` lists them. `arciv search <command> --help` is the per-command reference. Without the
 extra installed, `arciv search` just prints an install hint.
 
-The vector index (a local Chroma store) and the model live under the Arciv data dir by default
-(`arciv search status` prints the paths); an existing `~/.microrag` from the standalone MicroRag
-tool is reused as-is. The index is derived data: delete it and rebuild from your notes any time.
+The vector index (a local Chroma store), the keyword index (an SQLite FTS5 file next to it) and the
+model live under the Arciv data dir by default (`arciv search status` prints the paths); an existing
+`~/.microrag` from the standalone MicroRag tool is reused as-is. Both indexes are derived data:
+delete them and rebuild from your notes any time. An index built before keyword search existed gets
+its keyword index on the next `arciv search refresh`, without re-embedding anything. Keyword search
+needs FTS5 in Python's SQLite (uv-managed Python and Ubuntu's system Python have it); `arciv search
+index` stops with a clear message if yours does not.
 
 See [SETUP.md](SETUP.md) for installation and configuration.
 

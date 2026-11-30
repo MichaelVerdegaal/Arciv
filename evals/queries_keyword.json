@@ -1,0 +1,17 @@
+[
+  {"query": "127.0.0.11", "source": "docker-networking.md"},
+  {"query": "nicolaka/netshoot", "source": "docker-networking.md"},
+  {"query": "dangling=true", "source": "docker-volumes.md"},
+  {"query": "TAPPING_TERM", "source": "keyboard-firmware.md"},
+  {"query": "LCTL_T(KC_ESC)", "source": "keyboard-firmware.md"},
+  {"query": "ORT_ENABLE_ALL", "source": "onnx-optimization.md"},
+  {"query": "--keep-monthly 12", "source": "backup-strategy.md"},
+  {"query": "error: externally-managed-environment", "source": "python-packaging.md"},
+  {"query": "Belastingdienst voorlopige aanslag", "source": "tax-notes.md"},
+  {"query": "ORA-12541", "source": "daily-2026-03-12.md"},
+  {"query": "Pieter de Vries", "source": "daily-2026-03-12.md"},
+  {"query": "darts 0.31.0", "source": "daily-2026-03-12.md"},
+  {"query": "DATA-4183", "source": "daily-2026-03-19.md"},
+  {"query": "Femke Bakker", "source": "daily-2026-03-19.md"},
+  {"query": "KeyError: 'sku_id'", "source": "daily-2026-03-19.md"}
+]

@@ -85,3 +85,6 @@ jobs:
       - run: uv sync --frozen
       - run: uv run python -c "import arciv.cli.cli"
       - run: uv run arciv --help
+      # Keyword search needs FTS5 in Python's bundled SQLite. arciv.search.fts
+      # needs only core dependencies, so this runs without the search extra.
+      - run: uv run python -c "from arciv.search.fts import require_fts5; require_fts5()"

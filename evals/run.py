@@ -1,9 +1,15 @@
 """Retrieval-quality evaluation for `arciv search`.
 
 Indexes the fixture corpus in evals/corpus through the real pipeline
-(chunk -> embed -> store) into a throwaway database, runs the gold queries
-from evals/queries.json, and scores file-level retrieval: did the file that
-answers the query show up, and how high?
+(chunk -> embed -> Chroma + FTS5) into a throwaway database, runs every gold
+query set in vector, keyword and hybrid mode, and scores file-level
+retrieval: did the file that answers the query show up, and how high?
+
+Two query sets, reported separately:
+- paraphrase (queries.json): natural-language rewordings, which favour the
+  vector side.
+- keyword (queries_keyword.json): exact identifiers, names, error strings
+  and numbers, which favour the keyword side.
 
 Requires the embedding model (run `arciv search download` once). Fully offline.
 
@@ -20,18 +26,26 @@ from pathlib import Path
 
 from arciv.cli.output import EXIT_NOINPUT, EXIT_OK
 from arciv.cli.search import _load_embedder
+from arciv.search.constants import CANDIDATE_DEPTH, SearchMode
 from arciv.search.embedder import OnnxEmbedder
+from arciv.search.fts import FtsIndex
 from arciv.search.indexer import index_directory
+from arciv.search.retrieval import retrieve
 from arciv.search.store import Store
 
 EVALS_DIR = Path(__file__).parent
 CORPUS_DIR = EVALS_DIR / "corpus"
-QUERIES_FILE = EVALS_DIR / "queries.json"
-
-# Chunk-level retrieval depth before deduplicating to source files. Deep
-# enough that a relevant file ranked poorly still gets a reciprocal-rank
-# score instead of counting as a hard miss.
-RETRIEVE_CHUNKS = 25
+QUERY_SETS: dict[str, Path] = {
+    "paraphrase": EVALS_DIR / "queries.json",
+    "keyword": EVALS_DIR / "queries_keyword.json",
+}
+# Report order: the old behaviour first, then each side, then the fusion.
+MODES: tuple[SearchMode, ...] = (
+    SearchMode.VECTOR,
+    SearchMode.KEYWORD,
+    SearchMode.HYBRID,
+)
+COLLECTION = "eval"
 
 
 @dataclass
@@ -44,35 +58,51 @@ class QueryResult:
     rank: int | None  # 1-based rank of the first expected source, None = miss
 
 
-def load_queries(path: Path = QUERIES_FILE) -> list[dict]:
-    """Load the gold query set."""
+def load_queries(path: Path) -> list[dict]:
+    """Load one gold query set."""
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def evaluate(
-    corpus: Path,
-    queries: list[dict],
-    embedder: OnnxEmbedder,
-    store: Store,
-) -> list[QueryResult]:
-    """Index the corpus into the store and score every gold query.
+def build_index(
+    corpus: Path, embedder: OnnxEmbedder, store: Store, fts: FtsIndex
+) -> None:
+    """Index the corpus into the store and the keyword index.
 
     Raises:
         ValueError: If the corpus produced no chunks (querying an empty
             store would only yield a cryptic Chroma error).
     """
-    index_directory(corpus, embedder, store)
-    depth = min(RETRIEVE_CHUNKS, store.count())
-    if depth == 0:
+    index_directory(corpus, embedder, store, fts)
+    if store.count() == 0:
         raise ValueError(f"Corpus at {corpus} produced no chunks to evaluate.")
 
+
+def evaluate(
+    queries: list[dict],
+    mode: SearchMode,
+    embedder: OnnxEmbedder,
+    store: Store,
+    fts: FtsIndex,
+) -> list[QueryResult]:
+    """Score every gold query against an index built by ``build_index``.
+
+    Uses the CLI's own candidate list (``retrieve`` at CANDIDATE_DEPTH), so
+    a relevant file ranked poorly still gets a reciprocal-rank score instead
+    of counting as a hard miss.
+    """
     results = []
     for entry in queries:
         expected = entry["source"]
         expected = [expected] if isinstance(expected, str) else list(expected)
-        embedding = embedder.embed_query(entry["query"])
-        _, metadatas, _ = store.query(embedding, depth)
-        ranked = _ranked_sources(metadatas[0])
+        candidates = retrieve(
+            entry["query"],
+            mode,
+            {COLLECTION: store},
+            {COLLECTION: fts},
+            embedder,
+            depth=CANDIDATE_DEPTH,
+        )
+        ranked = _ranked_sources([c.metadata for c in candidates])
         results.append(
             QueryResult(
                 query=entry["query"],
@@ -134,50 +164,71 @@ def main(argv: list[str] | None = None) -> int:
     if embedder is None:
         return EXIT_NOINPUT
 
-    queries = load_queries()
+    query_sets = {name: load_queries(path) for name, path in QUERY_SETS.items()}
+    results: dict[str, dict[SearchMode, list[QueryResult]]] = {}
     with tempfile.TemporaryDirectory(prefix="arciv-search-eval-") as tmp:
-        store = Store(Path(tmp) / "db", "eval")
+        db_dir = Path(tmp) / "db"
+        store = Store(db_dir, COLLECTION)
+        fts = FtsIndex(db_dir, COLLECTION)
         try:
-            results = evaluate(CORPUS_DIR, queries, embedder, store)
+            build_index(CORPUS_DIR, embedder, store, fts)
         except ValueError as exc:
             print(exc, file=sys.stderr)
             return EXIT_NOINPUT
+        for set_name, queries in query_sets.items():
+            results[set_name] = {
+                mode: evaluate(queries, mode, embedder, store, fts) for mode in MODES
+            }
 
-    metrics = aggregate(results)
     if args.json:
         print(
             json.dumps(
                 {
-                    "metrics": metrics,
-                    "per_query": [
-                        {
-                            "query": r.query,
-                            "expected": r.expected,
-                            "rank": r.rank,
-                            "top": r.ranked_sources[:5],
+                    set_name: {
+                        mode.value: {
+                            "metrics": aggregate(mode_results),
+                            "per_query": [
+                                {
+                                    "query": r.query,
+                                    "expected": r.expected,
+                                    "rank": r.rank,
+                                    "top": r.ranked_sources[:5],
+                                }
+                                for r in mode_results
+                            ],
                         }
-                        for r in results
-                    ],
+                        for mode, mode_results in by_mode.items()
+                    }
+                    for set_name, by_mode in results.items()
                 },
                 ensure_ascii=False,
             )
         )
         return EXIT_OK
 
-    for key, value in metrics.items():
-        print(f"{key}\t{value}")
-    imperfect = sorted(
-        (r for r in results if r.rank != 1),
-        key=lambda r: (r.rank is not None, -(r.rank or 0)),
-    )
-    if imperfect:
-        print("\nnot ranked first:")
-        for r in imperfect:
-            label = f"rank {r.rank}" if r.rank is not None else "MISS"
-            print(f"  [{label}] {r.query!r}")
+    columns = ("queries", "hit@1", "hit@3", "hit@5", "mrr")
+    print("\t".join(("set", "mode", *columns)))
+    for set_name, by_mode in results.items():
+        for mode, mode_results in by_mode.items():
+            metrics = aggregate(mode_results)
             print(
-                f"          expected {', '.join(r.expected)}; got {r.ranked_sources[:3]}"
+                "\t".join((set_name, mode.value, *(str(metrics[c]) for c in columns)))
             )
+
+    # Misses for the default mode only; --json has every mode's ranks.
+    for set_name, by_mode in results.items():
+        imperfect = sorted(
+            (r for r in by_mode[SearchMode.HYBRID] if r.rank != 1),
+            key=lambda r: (r.rank is not None, -(r.rank or 0)),
+        )
+        if imperfect:
+            print(f"\n{set_name}, hybrid, not ranked first:")
+            for r in imperfect:
+                label = f"rank {r.rank}" if r.rank is not None else "MISS"
+                print(f"  [{label}] {r.query!r}")
+                print(
+                    f"          expected {', '.join(r.expected)}; got {r.ranked_sources[:3]}"
+                )
     return EXIT_OK
 
 
