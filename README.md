@@ -210,15 +210,15 @@ arciv search query "why did the nightly job fail" --mode vector
 ```
 
 In every mode, a cross-encoder (gte-multilingual-reranker-base, English and Dutch) then reads the
-query together with each of the top 30 chunks and reorders them by relevance. It is slower than
-retrieval: on a 4-core 2.1 GHz CPU a query takes about 4 seconds instead of 1.5, half of the extra
+query together with each of the top 10 chunks and reorders them by relevance. It is slower than
+retrieval: on a 4-core 2.1 GHz CPU a query takes about 3 seconds instead of 1.3, most of the extra
 time spent loading the model. `--no-rerank` skips it. Without the reranker model (an older `arciv search
 download`), queries log a one-line hint and return results in retrieval order.
 
 Each `--json` record has:
 
 - `rerank_score`: the cross-encoder's relevance, 0 to 1, higher is better; reranked results are
-  sorted by it. `null` with `--no-rerank`, without the reranker model, or past the top 30.
+  sorted by it. `null` with `--no-rerank`, without the reranker model, or past the top 10.
 - `retrieval_rank`: the 1-based position before reranking.
 - `score`: the retrieval score, higher is better. The RRF score in hybrid mode, cosine similarity in
   vector mode, BM25 relevance in keyword mode. Only compare scores within one query and mode.

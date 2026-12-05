@@ -76,7 +76,7 @@ archive DB. Locked pieces:
 - FTS5 is checked at runtime with a clear error. Linux is verified; the Windows smoke job runs the
   same check.
 
-Cross-encoder reranking (shipped): `rerank()` in `arciv/search/retrieval.py` rescores the top 30 of
+Cross-encoder reranking (shipped): `rerank()` in `arciv/search/retrieval.py` rescores the top 10 of
 `retrieve()`'s list with a cross-encoder that reads query and chunk together. On by default in every
 mode when the model is present; `--no-rerank` turns it off; a missing model logs a one-line hint and
 the query answers in retrieval order. Locked pieces:
@@ -84,30 +84,33 @@ the query answers in retrieval order. Locked pieces:
   (a conversion repo, not the author's). Same onnxruntime + tokenizers stack as the embedder, CPU
   only, no new dependency. Downloaded by `arciv search download` into its own folder under
   `SEARCH_HOME/model`. Output is one logit per pair, query first; the score is its sigmoid (0-1).
-- Chosen over `cross-encoder/ms-marco-MiniLM-L6-v2` (English-only: Dutch probe MRR 0.75 against
-  0.95), `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` int8 (lowered paraphrase MRR to 0.97),
-  `mxbai-rerank-xsmall-v1` int8 and `bge-reranker-base` int8 (both lowered paraphrase MRR to 0.98
-  and were weaker on Dutch) and `bge-reranker-v2-m3` int8 (1.45 s to score 30 chunks of the tiny
-  eval corpus alone).
-  `jina-reranker-v2-base-multilingual` is CC-BY-NC, so it was not tested. The gte fp32 export
-  took 4x as long as int8; it matched int8 on the committed sets and ranked one more of the 14
-  Dutch probe queries first.
-- The chunk is scored with its heading breadcrumb, as stored: stripping it scored lower.
-- Depth 30. On the two committed query sets every depth from 10 up reached MRR 1.0; a scratch
-  14-query Dutch probe gained 0.64 -> 0.87 / 0.89 / 0.95 / 0.96 at depth 10 / 20 / 30 / 50.
+- Picked for English (the notes are English with the odd Dutch word). The committed query sets
+  saturate (MRR 1.0 with most rerankers), so the choice rests on a scratch 30-query English probe
+  with chunk-level answers over the repo docs plus the eval corpus (138 chunks; not committed,
+  because its answers point into docs that keep changing). MRR at depth 10, no rerank 0.733:
+  `bge-reranker-v2-m3` int8 0.877, gte-multilingual int8 0.826, `gte-reranker-modernbert-base` fp32
+  0.834 / int8 0.794, `bge-reranker-base` int8 0.791, `mmarco-mMiniLMv2-L12` int8 0.785,
+  `ms-marco-MiniLM-L12-v2` 0.776, `ms-marco-MiniLM-L6-v2` 0.759, `mxbai-rerank-xsmall-v1` 0.747.
+  bge-v2-m3 ranks best but added 2.9 s per CLI query against gte's 1.9 s; modernbert fp32 is as slow.
+  MiniLM-L6 is the only one inside "a few hundred ms" (+0.4 s) but barely beats no reranking.
+  `jina-reranker-v2-base-multilingual` is CC-BY-NC, so it was not tested.
+- The chunk is scored with its heading breadcrumb, as stored: stripping it dropped the English
+  probe from 0.826 to 0.785.
+- Depth 10. Every depth from 10 up reached MRR 1.0 on the committed sets; on the English probe 10
+  ranked best (0.826, against 0.787 / 0.785 / 0.771 at 20 / 30 / 50).
 - One pair per ONNX run, no batching: the int8 model quantizes activations per run, so in a batch
   a pair's score moved with its batch-mates by up to 0.05. Single pairs were as fast as batches of
   4 on full-size chunks.
 - Cost, on a 4-core 2.1 GHz Xeon VM: about 1.4 s to load the model (half of it the 17 MB tokenizer)
-  plus 0.75 s to score 30 short eval chunks or 1.6 s for 30 full-size ones. A CLI query went from
-  1.5 s to 4.2 s. That is over the "few hundred ms" budget on that machine; `evals/run.py` prints
-  load time and per-query latency to check on the real one.
+  plus 0.3-0.5 s to score 10 chunks. A CLI query went from 1.3 s to 3.2 s. That is over the "few
+  hundred ms" budget on that machine; `evals/run.py` prints load time and per-query latency to
+  check on the real one.
 
 Follow-ups, deliberately out of the merge:
 - Reranker load time: every CLI query pays ~1.4 s to load the model. A long-running process (or
   a faster-loading model format) would remove it, if latency becomes the problem.
-- A committed Dutch query set for the evals: both committed sets are saturated (hybrid + rerank
-  scores MRR 1.0), so they cannot tell rerankers apart.
+- A harder committed query set: both committed sets are saturated (hybrid + rerank scores MRR 1.0),
+  so they cannot tell rerankers apart. Chunk-level answers over a larger fixture corpus would.
 - FTS5 over the archive DB itself (titles, URLs, domains), separate from the search index.
 - Auto-indexing: `arciv get` feeding archived markdown into the search index, or `arciv search`
   defaulting to the archive dir. The natural next step once the seam settles.
