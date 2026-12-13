@@ -30,6 +30,11 @@ from arciv.search.constants import (
     MODEL_ID,
     ONNX_DATA_FILENAME,
     ONNX_FILENAME,
+    RERANK_DEPTH,
+    RERANK_MODEL_DIR,
+    RERANK_MODEL_ID,
+    RERANK_MODEL_REVISION,
+    RERANK_ONNX_FILENAME,
     TOKENIZER_FILENAME,
     SearchMode,
 )
@@ -47,6 +52,7 @@ from .output import (
 if TYPE_CHECKING:
     from arciv.search.embedder import OnnxEmbedder
     from arciv.search.fts import FtsIndex
+    from arciv.search.reranker import Reranker
     from arciv.search.retrieval import Candidate
 
 
@@ -101,7 +107,7 @@ search_app = typer.Typer(
 
 @search_app.command()
 def download() -> None:
-    """Download the embedding model (one-time; the only networked command)."""
+    """Download the embedding and reranker models (one-time; the only networked command)."""
     import httpx
     from huggingface_hub import get_token, hf_hub_download
     from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
@@ -134,6 +140,15 @@ def download() -> None:
             logger.info(f"Downloaded {ONNX_DATA_FILENAME}")
         except EntryNotFoundError:
             logger.info(f"{ONNX_DATA_FILENAME} not present in repo; skipping")
+
+        for filename in (TOKENIZER_FILENAME, RERANK_ONNX_FILENAME):
+            local_path = hf_hub_download(
+                repo_id=RERANK_MODEL_ID,
+                filename=filename,
+                revision=RERANK_MODEL_REVISION,
+                local_dir=RERANK_MODEL_DIR,
+            )
+            logger.info(f"Downloaded reranker {filename} -> {local_path}")
     except (HfHubHTTPError, httpx.HTTPError) as exc:
         logger.error(
             f"Download from Hugging Face failed: {exc}. "
@@ -142,7 +157,12 @@ def download() -> None:
         raise typer.Exit(EXIT_UNAVAILABLE) from None
 
     if json_output():
-        emit_json({"model_dir": str(MODEL_DIR.resolve())})
+        emit_json(
+            {
+                "model_dir": str(MODEL_DIR.resolve()),
+                "reranker_dir": str(RERANK_MODEL_DIR.resolve()),
+            }
+        )
     else:
         logger.info(f"Model files saved to {MODEL_DIR.resolve()}")
 
@@ -331,6 +351,16 @@ def query(
             help="Separate plain-output paths with NUL instead of newline (xargs -0).",
         ),
     ] = False,
+    no_rerank: Annotated[
+        bool,
+        typer.Option(
+            "--no-rerank",
+            help=(
+                f"Keep retrieval order instead of rescoring the top {RERANK_DEPTH} "
+                "results with the cross-encoder (faster, usually worse)"
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Query the indexed store, best match first (JSONL with --json).
 
@@ -341,13 +371,19 @@ def query(
 
     By default (``--mode hybrid``) the semantic and the keyword ranking are
     fused, so exact names, identifiers and error strings are found as well as
-    paraphrases. In ``--json``, ``score`` is what results are sorted by (RRF,
-    cosine or BM25 by mode), ``confidence`` is the cosine similarity in percent
-    (null if the vector side did not return the chunk), and ``vector_rank`` /
-    ``keyword_rank`` are each retriever's rank (null if it did not return it).
+    paraphrases. When the reranker model is present, a cross-encoder then
+    rescores the top candidates against the query and reorders them
+    (``--no-rerank`` skips it).
+
+    In ``--json``, ``rerank_score`` is the cross-encoder's 0-1 relevance (null
+    when not reranked) and ``retrieval_rank`` the position before reranking.
+    ``score`` is the retrieval score (RRF, cosine or BM25 by mode),
+    ``confidence`` the cosine similarity in percent (null if the vector side
+    did not return the chunk), and ``vector_rank`` / ``keyword_rank`` each
+    retriever's rank (null if it did not return it).
     """
     from arciv.search.collections import read_roots, source_path
-    from arciv.search.retrieval import retrieve
+    from arciv.search.retrieval import rerank, retrieve
     from arciv.search.store import Store
 
     if text == "-":
@@ -382,8 +418,8 @@ def query(
     embedder = None if mode is SearchMode.KEYWORD else _require_embedder()
     fts_indexes = {} if mode is SearchMode.VECTOR else _require_fts_indexes(counts)
 
-    # The candidate list runs deeper than the limit: it is the list a
-    # reranker would reorder before the cut.
+    # The candidate list runs deeper than the limit, so the reranker can
+    # promote a chunk from below the cut.
     candidates = retrieve(
         text,
         mode,
@@ -392,6 +428,9 @@ def query(
         embedder,
         depth=max(limit, CANDIDATE_DEPTH),
     )
+    reranker = None if no_rerank else _load_reranker()
+    if reranker is not None:
+        candidates = rerank(text, candidates, reranker)
     results = candidates[:limit]
 
     roots = read_roots(DEFAULT_DB_DIR)
@@ -400,6 +439,12 @@ def query(
             meta = result.metadata
             emit_json(
                 {
+                    "rerank_score": (
+                        round(result.rerank_score, 4)
+                        if result.rerank_score is not None
+                        else None
+                    ),
+                    "retrieval_rank": result.retrieval_rank,
                     "score": round(result.score, 4),
                     "confidence": (
                         round(_confidence(result.distance), 2)
@@ -453,6 +498,7 @@ def status() -> None:
     model_present = (MODEL_DIR / ONNX_FILENAME).exists() and (
         MODEL_DIR / TOKENIZER_FILENAME
     ).exists()
+    reranker_present = _reranker_present()
 
     roots = read_roots(DEFAULT_DB_DIR)
     collections: list[dict[str, Any]] = []
@@ -469,6 +515,7 @@ def status() -> None:
     info: dict[str, Any] = {
         "model_dir": str(MODEL_DIR.resolve()),
         "model_present": model_present,
+        "reranker_present": reranker_present,
         "db_dir": str(DEFAULT_DB_DIR.resolve()),
         "collections": collections,
         "collections_count": len(collections),
@@ -488,6 +535,11 @@ def status() -> None:
 
     if not model_present:
         logger.warning("Model not downloaded yet. Run: arciv search download")
+    elif not reranker_present:
+        logger.warning(
+            "Reranker model not downloaded; queries are not reranked. "
+            "Run: arciv search download"
+        )
 
 
 @search_app.command()
@@ -530,8 +582,10 @@ def _confidence(distance: float) -> float:
 
 
 def _ranking_summary(result: "Candidate", mode: SearchMode) -> str:
-    """Return the verbose header's scores: confidence, plus ranks or BM25 by mode."""
+    """Return the verbose header's scores: rerank, confidence, ranks or BM25."""
     parts = []
+    if result.rerank_score is not None:
+        parts.append(f"rerank={result.rerank_score:.2f} (was #{result.retrieval_rank})")
     if result.distance is not None:
         parts.append(f"confidence={_confidence(result.distance):.1f}%")
     if mode is SearchMode.HYBRID:
@@ -651,3 +705,29 @@ def _load_embedder() -> "OnnxEmbedder | None":
         )
         return None
     return OnnxEmbedder(model_path=model_path, tokenizer_path=tokenizer_path)
+
+
+def _reranker_present() -> bool:
+    return (RERANK_MODEL_DIR / RERANK_ONNX_FILENAME).exists() and (
+        RERANK_MODEL_DIR / TOKENIZER_FILENAME
+    ).exists()
+
+
+def _load_reranker() -> "Reranker | None":
+    """Load the cross-encoder, or log a one-line hint and return None.
+
+    A missing reranker never fails a query: indexes downloaded before the
+    reranker existed keep working, in retrieval order.
+    """
+    from arciv.search.reranker import Reranker
+
+    if not _reranker_present():
+        logger.warning(
+            f"Reranker model not found in {RERANK_MODEL_DIR.resolve()}; results "
+            "are not reranked. Run: arciv search download"
+        )
+        return None
+    return Reranker(
+        model_path=RERANK_MODEL_DIR / RERANK_ONNX_FILENAME,
+        tokenizer_path=RERANK_MODEL_DIR / TOKENIZER_FILENAME,
+    )

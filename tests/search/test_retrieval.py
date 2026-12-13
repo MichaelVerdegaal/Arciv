@@ -7,7 +7,7 @@ import pytest
 
 from arciv.search.constants import SearchMode
 from arciv.search.fts import FtsIndex
-from arciv.search.retrieval import reciprocal_rank_fusion, retrieve
+from arciv.search.retrieval import reciprocal_rank_fusion, rerank, retrieve
 from arciv.search.store import Store
 
 
@@ -156,3 +156,60 @@ def test_same_chunk_id_in_two_collections_stays_two_candidates(tmp_path: Path) -
     )
     assert sorted(c.collection for c in candidates) == ["blog", "notes"]
     assert all(c.vector_rank and c.keyword_rank for c in candidates)
+
+
+class _WordReranker:
+    """Stub cross-encoder: scores a chunk by how many query words it contains."""
+
+    def score(self, query: str, passages: list[str]) -> np.ndarray:
+        words = query.lower().split()
+        return np.array(
+            [sum(w in p.lower() for w in words) / len(words) for p in passages],
+            np.float32,
+        )
+
+
+def test_retrieve_numbers_its_candidates(
+    indexed: tuple[dict[str, Store], dict[str, FtsIndex]],
+) -> None:
+    stores, fts_indexes = indexed
+    for mode in SearchMode:
+        candidates = retrieve(
+            "vector ORA-12541", mode, stores, fts_indexes, _AxisEmbedder()
+        )
+        assert [c.retrieval_rank for c in candidates] == list(
+            range(1, len(candidates) + 1)
+        )
+        assert all(c.rerank_score is None for c in candidates)
+
+
+def test_rerank_reorders_the_head_and_keeps_the_tail(
+    indexed: tuple[dict[str, Store], dict[str, FtsIndex]],
+) -> None:
+    stores, fts_indexes = indexed
+    candidates = retrieve("vector", SearchMode.VECTOR, stores, {}, _AxisEmbedder())
+    assert candidates[0].chunk_id == "semantic"
+    last = candidates[-1]
+
+    # The last-ranked chunk is the only full match for the query.
+    reranked = rerank(last.document, candidates, _WordReranker(), depth=3)
+    assert reranked[0].chunk_id == last.chunk_id
+    assert reranked[0].retrieval_rank == 3
+    assert reranked[0].rerank_score == pytest.approx(1.0)
+
+    # Depth 2 rescores the top two only: the third keeps its place, unscored,
+    # even though it is the best match.
+    shallow = rerank(last.document, candidates, _WordReranker(), depth=2)
+    assert shallow[2].chunk_id == last.chunk_id
+    assert shallow[2].rerank_score is None
+    assert all(c.rerank_score is not None for c in shallow[:2])
+
+
+def test_rerank_ties_keep_retrieval_order(
+    indexed: tuple[dict[str, Store], dict[str, FtsIndex]],
+) -> None:
+    stores, fts_indexes = indexed
+    candidates = retrieve("vector", SearchMode.VECTOR, stores, {}, _AxisEmbedder())
+    reranked = rerank("nothing matches", candidates, _WordReranker())
+    assert [c.chunk_id for c in reranked] == [c.chunk_id for c in candidates]
+    assert all(c.rerank_score == 0.0 for c in reranked)
